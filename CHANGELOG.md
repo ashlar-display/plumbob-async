@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
 ### Breaking changes
 
 - **Requires plumbob 0.6 and hdmi-hal-async 0.5** (the requirements were `0.5` and `0.4`):
