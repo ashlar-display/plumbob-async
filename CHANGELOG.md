@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Requires plumbob 0.6 and hdmi-hal-async 0.5** (the requirements were `0.5` and `0.4`):
+  plumbob-async drives plumbob's training core over hdmi-hal-async's traits.
+- **Requires display-types 0.8.1** (the requirement was `>=0.4.3, <0.7`), so plumbob-async
+  builds alongside piaf 0.11 and concordance 0.5. The `HdmiForumFrl` in plumbob-async's API
+  is now display-types 0.8's, the type concordance 0.5 chooses a rate in.
+
 ### Internal
 
 - Coverage runs the shared steps in `ashlar-display/.github`, and the ratchet commit is signed.
