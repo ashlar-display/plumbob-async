@@ -1,22 +1,19 @@
-use crate::{ClearableUpdateFlags, FrlConfig, LtpRequests, SourceTestConfig, UpdateFlags};
+use crate::{
+    ClearableUpdateFlags, DdcError, FrlConfig, LtpRequests, SourceTestConfig, UpdateFlags,
+};
 
 /// Async typed SCDC interface required by the FRL training state machine.
 ///
 /// This is the async counterpart to [`plumbob::ScdcClient`]: the same methods with the
 /// same meaning, each an `async fn`. See that trait for what implementations must
-/// guarantee, including where the poll interval belongs (inside the polled methods; an
-/// async implementation can await a timer there) and how to stop training early ("Stopping
-/// early"): for a deadline or a cancel signal, return one error of your own from a polled
-/// read and let every later call through. Training then ends through LTS:L, and `train`
-/// returns [`TrainingError::Scdc`](crate::TrainingError::Scdc) with that error; unlike a
-/// dropped `train` future, this turns FRL off at both ends (unless
-/// `exit_to_tmds_on_error` is off or the sink sets `FLT_no_timeout`). Never fail a read
-/// made after LTS:L has begun (after a `write_frl_config` with `NotSupported`), until a
-/// `write_frl_config` with an FRL rate starts training again. `culvert-async` implements
-/// it for its `Scdc<T>`.
+/// guarantee. No method has to wait: the trainer awaits its
+/// [`Delay`](crate::Delay) between the reads of a wait. To stop training early, give the
+/// trainer a cancel flag with [`FrlTrainer::with_cancel`](crate::FrlTrainer::with_cancel).
+/// `culvert-async` implements it for its `Scdc<T>`.
 pub trait ScdcClient {
-    /// Error type returned by SCDC operations.
-    type Error;
+    /// Error type returned by SCDC operations. Events carry its
+    /// [`kind`](DdcError::kind).
+    type Error: DdcError;
 
     /// Read `FLT_ready` (`Status_Flags_0` bit 6).
     ///
@@ -79,7 +76,7 @@ pub trait ScdcClient {
 /// `SendScdcClient::read_flt_ready(…)`.
 pub trait SendScdcClient: Send {
     /// Error type returned by SCDC operations.
-    type Error: Send;
+    type Error: DdcError + Send;
 
     /// See [`ScdcClient::read_flt_ready`].
     fn read_flt_ready(&mut self) -> impl Future<Output = Result<bool, Self::Error>> + Send;

@@ -1,5 +1,9 @@
+use core::time::Duration;
+
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
+use hdmi_hal_async::cancel::{Cancel, NoCancel};
 use hdmi_hal_async::phy::FrlPhy;
+use hdmi_hal_async::time::{Clock, Delay, Timestamp};
 use hdmi_hal_async::{EqParams, FrlOutput, LanePatterns};
 use plumbob::ClearableUpdateFlags;
 use plumbob::lts::{self, TrainingIo};
@@ -17,36 +21,76 @@ use crate::{
 use crate::TrainingTrace;
 
 type Error<C, P> = TrainingError<<C as ScdcClient>::Error, <P as FrlPhy>::Error>;
+type Done<C, P> = Trained<<C as ScdcClient>::Error, <P as FrlPhy>::Error>;
+#[cfg(feature = "alloc")]
+type Traced<C, P> = (Result<Done<C, P>, Error<C, P>>, TrainingTrace);
 
-/// The central async training type. Owns an async `ScdcClient` and an async `FrlPhy`.
+/// The central async training type. Owns an async `ScdcClient` and `FrlPhy`, the
+/// [`Clock`] and async [`Delay`] its waits run on, and a cancel flag ([`NoCancel`] unless
+/// [`with_cancel`](Self::with_cancel) gives one).
 ///
 /// The async counterpart to [`plumbob::FrlTrainer`]: it runs plumbob's state machine,
-/// [`plumbob::lts::run`], awaiting each SCDC and PHY operation, so it yields to the
-/// executor wherever the I/O waits. Reusable across training attempts; use
-/// [`into_parts`](Self::into_parts) to recover the SCDC client and PHY.
+/// [`plumbob::lts::run`], awaiting each SCDC and PHY operation and each delay, so it yields
+/// to the executor wherever they wait. Reusable across training attempts; use
+/// [`into_parts`](Self::into_parts) to recover the parts.
 ///
 /// # Cancellation
+///
+/// Stop an attempt with the cancel flag: training reads it before each read of a wait and
+/// before each rate is configured, runs LTS:L and returns
+/// [`TrainingOutcome::Cancelled`](crate::TrainingOutcome::Cancelled). A wall-clock deadline
+/// is a [`Cancel`] over a clock.
 ///
 /// [`train`](Self::train) is not cancel-safe. Dropping its future — a `select!` against
 /// a hot-unplug, a `timeout` — stops training wherever it is: the sink may be configured
 /// for an FRL rate and the PHY driving training patterns, and no LTS:L runs, since a
 /// future cannot await anything once dropped. Call [`exit_to_tmds`](Self::exit_to_tmds)
-/// afterwards to turn FRL off at both ends. Bounding training is better left to the poll
-/// limits in [`TrainingConfig`], which end every attempt in a defined state.
-pub struct FrlTrainer<C, P> {
+/// afterwards to turn FRL off at both ends.
+pub struct FrlTrainer<C, P, K, D, X = NoCancel> {
     scdc: C,
     phy: P,
+    clock: K,
+    delay: D,
+    cancel: X,
 }
 
-impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
-    /// Constructs a new `FrlTrainer` owning the given async SCDC client and PHY.
-    pub fn new(scdc: C, phy: P) -> Self {
-        Self { scdc, phy }
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay> FrlTrainer<C, P, K, D, NoCancel> {
+    /// Constructs a new `FrlTrainer` owning the given parts, never cancelled.
+    pub fn new(scdc: C, phy: P, clock: K, delay: D) -> Self {
+        Self {
+            scdc,
+            phy,
+            clock,
+            delay,
+            cancel: NoCancel,
+        }
+    }
+}
+
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> FrlTrainer<C, P, K, D, X> {
+    /// The same trainer with `cancel` as its cancel flag.
+    ///
+    /// Training reads it at entry, before each read of a wait and before each rate is
+    /// configured, never inside LTS:L, and never clears it: reset it before the next
+    /// attempt. A flag set during a delay is seen when the delay ends.
+    pub fn with_cancel<X2: Cancel>(self, cancel: X2) -> FrlTrainer<C, P, K, D, X2> {
+        FrlTrainer {
+            scdc: self.scdc,
+            phy: self.phy,
+            clock: self.clock,
+            delay: self.delay,
+            cancel,
+        }
     }
 
-    /// Consumes the trainer and returns the SCDC client and PHY.
-    pub fn into_parts(self) -> (C, P) {
-        (self.scdc, self.phy)
+    /// Consumes the trainer and returns the SCDC client, PHY, clock, delay and cancel flag.
+    pub fn into_parts(self) -> (C, P, K, D, X) {
+        (self.scdc, self.phy, self.clock, self.delay, self.cancel)
+    }
+
+    /// The clock the waits are measured on.
+    pub fn clock(&self) -> &K {
+        &self.clock
     }
 
     /// The SCDC client.
@@ -82,11 +126,23 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
     /// [`train`](Self::train) future (see [Cancellation](Self#cancellation)). Safe to call
     /// in any state, and again. Every step is attempted even when one fails.
     pub async fn exit_to_tmds(&mut self) -> Result<(), ExitError<C::Error, P::Error>> {
+        self.exit_to_tmds_with_events(&mut |_| {}).await
+    }
+
+    /// Like [`exit_to_tmds`](Self::exit_to_tmds), calling `record` with each event: at most
+    /// [`MAX_EXIT_EVENTS`](crate::MAX_EXIT_EVENTS).
+    pub async fn exit_to_tmds_with_events<F: FnMut(TrainingEvent)>(
+        &mut self,
+        record: &mut F,
+    ) -> Result<(), ExitError<C::Error, P::Error>> {
         let mut io = AsyncIo {
             scdc: &mut self.scdc,
             phy: &mut self.phy,
+            clock: &self.clock,
+            delay: &mut self.delay,
+            cancel: &self.cancel,
         };
-        lts::exit_to_tmds(&mut io, &mut |_| {}).await
+        lts::exit_to_tmds(&mut io, record).await
     }
 
     /// Trains at a single rate: `train(&[rate], config)`.
@@ -94,7 +150,7 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         &mut self,
         rate: HdmiForumFrl,
         config: &TrainingConfig,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         self.train(&[rate], config).await
     }
 
@@ -106,7 +162,7 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         &mut self,
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         self.train_with_events(rates, config, &mut |_| {}).await
     }
 
@@ -117,7 +173,7 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         &mut self,
         rate: HdmiForumFrl,
         config: &TrainingConfig,
-    ) -> (Result<Trained, Error<C, P>>, TrainingTrace) {
+    ) -> Traced<C, P> {
         self.train_traced(&[rate], config).await
     }
 
@@ -130,7 +186,7 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         &mut self,
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
-    ) -> (Result<Trained, Error<C, P>>, TrainingTrace) {
+    ) -> Traced<C, P> {
         let mut events = Vec::new();
         let result = self
             .train_with_events(rates, config, &mut |event| events.push(event))
@@ -147,22 +203,30 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
         rates: &[HdmiForumFrl],
         config: &TrainingConfig,
         record: &mut F,
-    ) -> Result<Trained, Error<C, P>> {
+    ) -> Result<Done<C, P>, Error<C, P>> {
         let mut io = AsyncIo {
             scdc: &mut self.scdc,
             phy: &mut self.phy,
+            clock: &self.clock,
+            delay: &mut self.delay,
+            cancel: &self.cancel,
         };
         lts::run(&mut io, rates, config, record).await
     }
 }
 
-/// [`TrainingIo`] over an async `ScdcClient` and `FrlPhy`.
-struct AsyncIo<'a, C, P> {
+/// [`TrainingIo`] over the trainer's parts.
+struct AsyncIo<'a, C, P, K, D, X> {
     scdc: &'a mut C,
     phy: &'a mut P,
+    clock: &'a K,
+    delay: &'a mut D,
+    cancel: &'a X,
 }
 
-impl<C: ScdcClient, P: FrlPhy> TrainingIo for AsyncIo<'_, C, P> {
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> TrainingIo
+    for AsyncIo<'_, C, P, K, D, X>
+{
     type ScdcError = C::Error;
     type PhyError = P::Error;
 
@@ -208,6 +272,18 @@ impl<C: ScdcClient, P: FrlPhy> TrainingIo for AsyncIo<'_, C, P> {
 
     async fn adjust_equalization(&mut self, params: EqParams) -> Result<(), P::Error> {
         self.phy.adjust_equalization(params).await
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    async fn delay(&mut self, duration: Duration) {
+        self.delay.delay(duration).await;
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
     }
 }
 

@@ -39,8 +39,6 @@ dependencies = [
 [[package]]
 name = "plumbob"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f8e013c3ec79f8dbd3beaa540bedffd31396d7798334faca5714ec5d6c2da4f"
 dependencies = [
  "display-types",
  "hdmi-hal",

@@ -39,13 +39,16 @@ use plumbob_async::{
 struct MyScdcClient { /* async I²C / DDC transport */ }
 # #[derive(Debug)]
 # struct MyError;
+# impl plumbob_async::DdcError for MyError {
+#     fn kind(&self) -> plumbob_async::DdcErrorKind { plumbob_async::DdcErrorKind::Other }
+# }
 
 impl ScdcClient for MyScdcClient {
     type Error = MyError;
 
-    // Status_Flags_0 bit 6. Polled in LTS:2: await the poll interval (2 ms by default) here.
+    // Status_Flags_0 bit 6. Polled in LTS:2.
     async fn read_flt_ready(&mut self) -> Result<bool, MyError> { todo!() }
-    // Update_0, all seven flags. Polled in LTS:3 and LTS:P: await the poll interval here too.
+    // Update_0, all seven flags. Polled in LTS:3 and LTS:P.
     async fn read_update_flags(&mut self) -> Result<UpdateFlags, MyError> { todo!() }
     async fn clear_update_flags(&mut self, flags: ClearableUpdateFlags) -> Result<(), MyError> { todo!() }
     async fn read_ltp_requests(&mut self) -> Result<LtpRequests, MyError> { todo!() }
@@ -84,6 +87,17 @@ requests for a lower rate step down through the list:
 #     async fn write_config_0_defaults(&mut self) -> Result<(), Infallible> { Ok(()) }
 #     async fn write_frl_config(&mut self, _: FrlConfig) -> Result<(), Infallible> { Ok(()) }
 # }
+# // The clock and delay: the delay advances the clock.
+# #[derive(Clone, Default)]
+# struct Time(std::rc::Rc<core::cell::Cell<u64>>);
+# impl plumbob_async::Clock for Time {
+#     fn now(&self) -> plumbob_async::Timestamp { plumbob_async::Timestamp::from_micros(self.0.get()) }
+# }
+# impl plumbob_async::Delay for Time {
+#     async fn delay(&mut self, duration: core::time::Duration) {
+#         self.0.set(self.0.get() + duration.as_micros() as u64);
+#     }
+# }
 # // A PHY that accepts every call.
 # struct Phy;
 # impl plumbob_async::FrlPhy for Phy {
@@ -96,15 +110,20 @@ requests for a lower rate step down through the list:
 # fn main() {
 #     // The example runs twice: a ready sink takes the `Success` arm, the other `FallbackRequired`.
 #     for ready in [true, false] {
-#         let trained = pollster::block_on(example(Sink { ready, passed: false }, Phy)).unwrap();
+#         let sink = Sink { ready, passed: false };
+#         let time = Time::default();
+#         let trained = pollster::block_on(example(sink, Phy, time.clone(), time)).unwrap();
 #         assert_eq!(trained, ready);
 #     }
 # }
-# async fn example<S, P>(scdc: S, phy: P) -> Result<bool, plumbob_async::TrainingError<S::Error, P::Error>>
+# async fn example<S, P>(
+#     scdc: S, phy: P, clock: impl plumbob_async::Clock, delay: impl plumbob_async::Delay,
+# ) -> Result<bool, plumbob_async::TrainingError<S::Error, P::Error>>
 # where S: plumbob_async::ScdcClient, P: plumbob_async::FrlPhy {
 use plumbob_async::{FrlTrainer, HdmiForumFrl, TrainingConfig, TrainingOutcome};
 
-let mut trainer = FrlTrainer::new(scdc, phy);
+// `clock` and `delay` are the platform's: hdmi-hal-async's `Clock` and `Delay`.
+let mut trainer = FrlTrainer::new(scdc, phy, clock, delay);
 let config = TrainingConfig::default();
 
 let rates = [
@@ -142,18 +161,24 @@ The plain traits promise nothing about their futures, so code generic over `Scdc
 and `FrlPhy` cannot spawn training on a multi-threaded executor. For that, implement the
 `Send` twins, `SendScdcClient` and hdmi-hal-async's `SendFrlPhy` (re-exported): the same
 methods, returning futures that are `Send`, with errors that are `Send`. With both,
-the futures of `train`, the other training methods and `exit_to_tmds` are `Send` in
-generic code (`train_with_events` given a `Send` callback). Bound the code by the twins
+a `SendDelay`, and a clock and cancel flag that are `Send + Sync`, the futures of `train`,
+the other training methods and `exit_to_tmds` are `Send` in generic code
+(`train_with_events` given a `Send` callback). Bound the code by the twins
 alone, as below: adding `+ ScdcClient` or `+ FrlPhy`, which the twins imply anyway, makes
 the compiler use that bound instead of the blanket implementation, and the futures are no
 longer known to be `Send`:
 
 ```rust
-use plumbob_async::{FrlTrainer, HdmiForumFrl, SendFrlPhy, SendScdcClient, TrainingConfig};
+use plumbob_async::{
+    Clock, FrlTrainer, HdmiForumFrl, SendDelay, SendFrlPhy, SendScdcClient, TrainingConfig,
+};
 # use plumbob_async::{ClearableUpdateFlags, FrlConfig, LtpRequests, SourceTestConfig, UpdateFlags};
 # struct MyThreadSafeScdcClient;
 # #[derive(Debug)]
 # struct MyError;
+# impl plumbob_async::DdcError for MyError {
+#     fn kind(&self) -> plumbob_async::DdcErrorKind { plumbob_async::DdcErrorKind::Other }
+# }
 # // A stand-in with tokio::spawn's bound: the future must be `Send + 'static`.
 # mod tokio {
 #     pub fn spawn<F: core::future::Future + Send + 'static>(_future: F) {}
@@ -172,10 +197,12 @@ impl SendScdcClient for MyThreadSafeScdcClient {
 #     async fn write_frl_config(&mut self, _: FrlConfig) -> Result<(), MyError> { todo!() }
 }
 
-fn spawn_training<C, P>(mut trainer: FrlTrainer<C, P>, rates: &'static [HdmiForumFrl])
+fn spawn_training<C, P, K, D>(mut trainer: FrlTrainer<C, P, K, D>, rates: &'static [HdmiForumFrl])
 where
     C: SendScdcClient + 'static,
     P: SendFrlPhy + 'static,
+    K: Clock + Send + Sync + 'static,
+    D: SendDelay + 'static,
 {
     tokio::spawn(async move {
         match trainer.train(rates, &TrainingConfig::default()).await {
@@ -189,8 +216,8 @@ where
 A twin implementation is also an implementation of the plain trait, so it works with
 code written against either. Import the trait your code is bounded by: with both in
 scope, method calls on a twin implementation are ambiguous. Code that keeps the types
-concrete needs no twins: its `train` future is `Send` when the client's and PHY's futures
-and error types are.
+concrete needs no twins: its `train` future is `Send` when the client's, PHY's and delay's
+futures and the error types are, and the clock and flag are `Sync`.
 
 ## Training procedure
 
@@ -199,7 +226,7 @@ The procedure is plumbob's — LTS:2 (prepare), LTS:3 (train), LTS:P (pass), wit
 `FallbackRequired` and after an I/O error — because it is plumbob's code: `FrlTrainer` runs `plumbob::lts::run`
 over its async SCDC client and PHY. See
 [plumbob's README](https://github.com/ashlar-display/plumbob#training-procedure) and
-architecture document for the states, the poll and retrain limits, and the per-lane rules.
+architecture document for the states, the time and retrain limits, and the per-lane rules.
 
 `FallbackRequired { reason }` means no listed rate trained; `TrainingError` means a hard
 I/O failure from the SCDC client or PHY. The two are kept distinct so a caller diagnosing
@@ -210,10 +237,15 @@ the display is disabled or unplugged, or before a mode change.
 
 ## Cancellation
 
-`train` is not cancel-safe. Dropping its future — losing a `select!` against a
-hot-unplug event, or hitting a `timeout` — stops training wherever it is, and a dropped
-future cannot run LTS:L: the sink may be left configured for an FRL rate and the PHY
-driving training patterns. After dropping one, turn FRL off at both ends yourself:
+To stop an attempt (a hot-unplug, a shutdown), give the trainer a cancel flag with
+`with_cancel`: hdmi-hal's `Cancel`, which `&AtomicBool` implements. Training reads it
+before each read of a wait and before each rate is configured, runs LTS:L, and `train`
+returns `TrainingOutcome::Cancelled`. A wall-clock deadline is a `Cancel` over a clock.
+
+`train` is not cancel-safe. Dropping its future — losing a `select!`, or hitting a
+`timeout` — stops training wherever it is, and a dropped future cannot run LTS:L: the sink
+may be left configured for an FRL rate and the PHY driving training patterns. After
+dropping one, turn FRL off at both ends yourself:
 
 ```rust,ignore
 select! {
@@ -224,26 +256,17 @@ select! {
 }
 ```
 
-To bound how long training takes, prefer the poll limits in `TrainingConfig`: every
-attempt that hits one ends in a defined state — with LTS:L already run, or, while the sink
+Every attempt also ends on its own: each wait has a time limit in `TrainingConfig` (unless
+set otherwise), and ends in a defined state — with LTS:L already run, or, while the sink
 sets `FLT_no_timeout` (compliance testing), with the link held for the test equipment
 (`TrainingOutcome::NoTimeoutHold`).
-
-For a wall-clock deadline, or to stop on a signal without dropping the future, fail one
-polled `ScdcClient` read with an error of your own and let every later call through:
-training stops, LTS:L turns FRL off at both ends, and `train` returns
-`TrainingError::Scdc` with your error. Never fail a read made after LTS:L has begun
-(after a `write_frl_config` with `HdmiForumFrl::NotSupported`), until a
-`write_frl_config` with an FRL rate starts training again. LTS:L is skipped with
-`TrainingConfig::exit_to_tmds_on_error` off, and the link is held while the sink sets
-`FLT_no_timeout`; `plumbob::ScdcClient`'s "Stopping early" has the details.
 
 ## Diagnostics
 
 Enable the `alloc` feature to get `train_traced` (and `train_at_rate_traced`), which
 return a `TrainingTrace` alongside the result, whether that is an outcome or an error.
-The trace and its `TrainingEvent`s are plumbob's: a sync trace and an async trace of the
-same sink are identical.
+The trace and its stamped `TrainingEvent`s are plumbob's: a sync trace and an async trace
+of the same sink over the same clock are identical.
 
 ```rust
 # use core::convert::Infallible;
@@ -271,6 +294,17 @@ same sink are identical.
 #     async fn write_config_0_defaults(&mut self) -> Result<(), Infallible> { Ok(()) }
 #     async fn write_frl_config(&mut self, _: FrlConfig) -> Result<(), Infallible> { Ok(()) }
 # }
+# // The clock and delay: the delay advances the clock.
+# #[derive(Clone, Default)]
+# struct Time(std::rc::Rc<core::cell::Cell<u64>>);
+# impl plumbob_async::Clock for Time {
+#     fn now(&self) -> plumbob_async::Timestamp { plumbob_async::Timestamp::from_micros(self.0.get()) }
+# }
+# impl plumbob_async::Delay for Time {
+#     async fn delay(&mut self, duration: core::time::Duration) {
+#         self.0.set(self.0.get() + duration.as_micros() as u64);
+#     }
+# }
 # // A PHY that accepts every call.
 # struct Phy;
 # impl plumbob_async::FrlPhy for Phy {
@@ -285,14 +319,16 @@ same sink are identical.
 # #[cfg(feature = "alloc")]
 # fn main() {
 #     use plumbob_async::HdmiForumFrl::{Rate10Gbps4Lanes, Rate12Gbps4Lanes, Rate6Gbps4Lanes};
-#     let mut trainer = plumbob_async::FrlTrainer::new(Sink { ready: true, passed: false }, Phy);
+#     let sink = Sink { ready: true, passed: false };
+#     let time = Time::default();
+#     let mut trainer = plumbob_async::FrlTrainer::new(sink, Phy, time.clone(), time);
 #     let rates = [Rate12Gbps4Lanes, Rate10Gbps4Lanes, Rate6Gbps4Lanes];
 #     let (ok, events) = pollster::block_on(example(&mut trainer, rates, Default::default()));
 #     assert!(ok && events > 0);
 # }
 # #[cfg(feature = "alloc")]
 # async fn example<S: plumbob_async::ScdcClient, P: plumbob_async::FrlPhy>(
-#     trainer: &mut plumbob_async::FrlTrainer<S, P>,
+#     trainer: &mut plumbob_async::FrlTrainer<S, P, impl plumbob_async::Clock, impl plumbob_async::Delay>,
 #     rates: [plumbob_async::HdmiForumFrl; 3],
 #     config: plumbob_async::TrainingConfig,
 # ) -> (bool, usize) where S::Error: core::fmt::Debug, P::Error: core::fmt::Debug {
@@ -366,12 +402,10 @@ or runtime crate.
   does not decode raw register bytes.
 - **PHY vendor sequences** — plumbob-async calls `FrlPhy` methods; the register
   sequences live in platform PHY backends.
-- **Timing and inter-poll delay** — the poll limits in `TrainingConfig` are the only
-  timeout mechanism, and a wall-clock deadline is the caller's (see "Cancellation"); the
-  interval belongs inside the polled `ScdcClient` methods, and awaiting it is what lets
-  other tasks run: an `ScdcClient` whose futures are always ready keeps the executor for
-  the whole `train` call (up to 7000 polls with the defaults; see plumbob's architecture
-  document for the bound).
+- **A clock or timer** — the caller supplies the `Clock` and `Delay`; the waits and their
+  limits are plumbob's. Awaiting the delay is what lets other tasks run: a `Delay` that
+  blocks, or a `poll_interval` of zero over a bus that never waits, keeps the executor for
+  a whole wait (see plumbob's architecture document for how long one call can take).
 - **Executor dependency** — no runtime crate is in the dependency graph. The plain
   traits' futures are not required to be `Send`; for a multi-threaded executor, implement
   the `Send` twins (see "Multi-threaded executors").
