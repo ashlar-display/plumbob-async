@@ -38,9 +38,9 @@ pub use trainer::FrlTrainer;
 pub use plumbob::{
     CancelPoint, ClearableUpdateFlags, DdcError, DdcErrorKind, ExitError, ExitStatus,
     FallbackReason, FfeLevels, FrlConfig, FrlStartWait, LtpReq, LtpRequests, MAX_EXIT_EVENTS,
-    MAX_SINK_EVENTS_PER_PASS, MAX_WARNINGS, OnFfeChange, RateList, RefusalReason, SourceTestConfig,
-    TmdsExit, Trained, TrainingConfig, TrainingEnd, TrainingError, TrainingEvent,
-    TrainingEventKind, TrainingOutcome, TrainingStep, TrainingWarning, UpdateFlags,
+    MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS, MAX_WARNINGS, OnFfeChange, RateList,
+    RefusalReason, SourceTestConfig, TmdsExit, Trained, TrainingConfig, TrainingEnd, TrainingError,
+    TrainingEvent, TrainingEventKind, TrainingOutcome, TrainingStep, TrainingWarning, UpdateFlags,
     lts::MAX_READS_WITHOUT_PROGRESS, max_events,
 };
 
