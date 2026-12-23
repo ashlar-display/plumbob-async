@@ -5,8 +5,11 @@ extern crate std;
 
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::vec::Vec;
 
 use display_types::cea861::hdmi_forum::HdmiForumFrl;
@@ -14,7 +17,8 @@ use hdmi_hal_async::LtpPattern;
 
 use super::*;
 use crate::{
-    FallbackReason, FfeLevels, LtpReq, SendFrlPhy, SendScdcClient, TrainingOutcome,
+    CancelPoint, DdcError, DdcErrorKind, ExitStatus, FallbackReason, FfeLevels, LtpReq, SendDelay,
+    SendFrlPhy, SendScdcClient, TmdsExit, TrainingEnd, TrainingEventKind, TrainingOutcome,
     TrainingWarning, TxFfeRestrictions,
 };
 
@@ -51,6 +55,52 @@ async fn operation(
     } else {
         Ok(())
     }
+}
+
+/// The sink's error: the operation that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fail(&'static str);
+
+impl DdcError for Fail {
+    fn kind(&self) -> DdcErrorKind {
+        DdcErrorKind::Other
+    }
+}
+
+/// Simulated time, shared by the clock and the delay, in microseconds. The delay is the
+/// only thing that advances it.
+#[derive(Clone, Default)]
+struct SimTime {
+    micros: Arc<AtomicU64>,
+    waits: bool,
+}
+
+impl SimTime {
+    fn elapsed(&self) -> Duration {
+        Duration::from_micros(self.micros.load(Ordering::Relaxed))
+    }
+}
+
+impl Clock for SimTime {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_micros(self.micros.load(Ordering::Relaxed))
+    }
+}
+
+impl SendDelay for SimTime {
+    async fn delay(&mut self, duration: Duration) {
+        if self.waits {
+            WaitOnce(false).await;
+        }
+        self.micros
+            .fetch_add(duration.as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// A trainer over simulated time.
+fn trainer<C: ScdcClient, P: FrlPhy>(scdc: C, phy: P) -> FrlTrainer<C, P, SimTime, SimTime> {
+    let time = SimTime::default();
+    FrlTrainer::new(scdc, phy, time.clone(), time)
 }
 
 fn all(req: LtpReq) -> LtpRequests {
@@ -105,10 +155,12 @@ impl Sink {
 }
 
 impl ScdcClient for Sink {
-    type Error = &'static str;
+    type Error = Fail;
 
-    async fn read_flt_ready(&mut self) -> Result<bool, &'static str> {
-        operation(self.waits, self.fail, "read_flt_ready").await?;
+    async fn read_flt_ready(&mut self) -> Result<bool, Fail> {
+        operation(self.waits, self.fail, "read_flt_ready")
+            .await
+            .map_err(Fail)?;
         let ready = self
             .flt_ready_after
             .is_some_and(|n| self.flt_ready_polls >= n);
@@ -116,8 +168,10 @@ impl ScdcClient for Sink {
         Ok(ready)
     }
 
-    async fn read_update_flags(&mut self) -> Result<UpdateFlags, &'static str> {
-        operation(self.waits, self.fail, "read_update_flags").await?;
+    async fn read_update_flags(&mut self) -> Result<UpdateFlags, Fail> {
+        operation(self.waits, self.fail, "read_update_flags")
+            .await
+            .map_err(Fail)?;
         if self.configured {
             if let Some(config) = self.source_test_change.take() {
                 self.source_test = config;
@@ -132,11 +186,10 @@ impl ScdcClient for Sink {
         Ok(self.flags)
     }
 
-    async fn clear_update_flags(
-        &mut self,
-        flags: ClearableUpdateFlags,
-    ) -> Result<(), &'static str> {
-        operation(self.waits, self.fail, "clear_update_flags").await?;
+    async fn clear_update_flags(&mut self, flags: ClearableUpdateFlags) -> Result<(), Fail> {
+        operation(self.waits, self.fail, "clear_update_flags")
+            .await
+            .map_err(Fail)?;
         self.cleared.push(flags);
         if flags.flt_update && self.flags.flt_update {
             self.flags.flt_update = false;
@@ -150,24 +203,32 @@ impl ScdcClient for Sink {
         Ok(())
     }
 
-    async fn read_ltp_requests(&mut self) -> Result<LtpRequests, &'static str> {
-        operation(self.waits, self.fail, "read_ltp_requests").await?;
+    async fn read_ltp_requests(&mut self) -> Result<LtpRequests, Fail> {
+        operation(self.waits, self.fail, "read_ltp_requests")
+            .await
+            .map_err(Fail)?;
         Ok(self.rounds.front().copied().unwrap_or(all(LtpReq::None)))
     }
 
-    async fn read_source_test_config(&mut self) -> Result<SourceTestConfig, &'static str> {
-        operation(self.waits, self.fail, "read_source_test_config").await?;
+    async fn read_source_test_config(&mut self) -> Result<SourceTestConfig, Fail> {
+        operation(self.waits, self.fail, "read_source_test_config")
+            .await
+            .map_err(Fail)?;
         Ok(self.source_test)
     }
 
-    async fn write_config_0_defaults(&mut self) -> Result<(), &'static str> {
-        operation(self.waits, self.fail, "write_config_0_defaults").await?;
+    async fn write_config_0_defaults(&mut self) -> Result<(), Fail> {
+        operation(self.waits, self.fail, "write_config_0_defaults")
+            .await
+            .map_err(Fail)?;
         self.config_0_writes += 1;
         Ok(())
     }
 
-    async fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), &'static str> {
-        operation(self.waits, self.fail, "write_frl_config").await?;
+    async fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), Fail> {
+        operation(self.waits, self.fail, "write_frl_config")
+            .await
+            .map_err(Fail)?;
         self.frl_configs.push(config);
         self.configured = config.frl_rate != HdmiForumFrl::NotSupported;
         Ok(())
@@ -220,7 +281,7 @@ fn per_lane() -> LtpRequests {
 #[pollster::test]
 async fn trains_through_async_io() {
     let sink = Sink::training(&[per_lane(), all(LtpReq::FfeChange), all(LtpReq::None)]);
-    let mut trainer = FrlTrainer::new(sink, Phy::default());
+    let mut trainer = trainer(sink, Phy::default());
     let outcome = trainer.train(&[RATE], &TrainingConfig::default()).await;
     assert!(matches!(
         outcome.map(|trained| trained.outcome),
@@ -229,7 +290,7 @@ async fn trains_through_async_io() {
             ..
         })
     ));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     // The flags reach the sink exactly as plumbob clears them: `FLT_update` in LTS:2 and
     // after each round of requests, then `FRL_start`.
     assert_eq!(
@@ -270,8 +331,8 @@ async fn trains_through_async_io() {
 #[pollster::test]
 async fn io_that_waits_gives_the_same_result() {
     let rounds = [per_lane(), all(LtpReq::None)];
-    let mut sync_like = FrlTrainer::new(Sink::training(&rounds), Phy::default());
-    let mut waiting = FrlTrainer::new(
+    let mut sync_like = trainer(Sink::training(&rounds), Phy::default());
+    let mut waiting = trainer(
         Sink {
             waits: true,
             ..Sink::training(&rounds)
@@ -296,11 +357,11 @@ async fn a_source_test_update_during_training_reaches_the_phy() {
         source_test_change: Some(no_ffe),
         ..Sink::training(&[per_lane(), all(LtpReq::None)])
     };
-    let mut trainer = FrlTrainer::new(sink, Phy::default());
+    let mut trainer = trainer(sink, Phy::default());
     let mut reads = Vec::new();
     let outcome = trainer
         .train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
-            if let TrainingEvent::SourceTestConfigRead { config, .. } = event {
+            if let TrainingEventKind::SourceTestConfigRead { config, .. } = event.kind {
                 reads.push(config);
             }
         })
@@ -313,7 +374,7 @@ async fn a_source_test_update_during_training_reaches_the_phy() {
         })
     ));
     assert_eq!(reads, [SourceTestConfig::default(), no_ffe]);
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert!(!sink.flags.source_test_update);
     assert!(sink.cleared.contains(&SOURCE_TEST_UPDATE));
     // The equalization of LTS:2's rate setup, then the re-send with the new restrictions.
@@ -333,9 +394,10 @@ async fn a_source_test_update_during_training_reaches_the_phy() {
 
 #[pollster::test]
 async fn a_fallback_returns_the_phy_to_tmds() {
-    let mut trainer = FrlTrainer::new(Sink::default(), Phy::default());
+    let mut trainer = trainer(Sink::default(), Phy::default());
     let mut config = TrainingConfig::default();
-    config.flt_ready_polls = 3;
+    // Reads at 0, 2 and 4 ms.
+    config.flt_ready_timeout = Some(Duration::from_millis(4));
     let outcome = trainer.train_at_rate(RATE, &config).await;
     assert!(matches!(
         outcome.map(|trained| trained.outcome),
@@ -345,7 +407,7 @@ async fn a_fallback_returns_the_phy_to_tmds() {
         })
     ));
 
-    let (_, phy) = trainer.into_parts();
+    let (_, phy, ..) = trainer.into_parts();
     assert_eq!(phy.rates.last(), Some(&HdmiForumFrl::NotSupported));
 }
 
@@ -365,11 +427,11 @@ async fn scdc_and_phy_errors_are_returned() {
             fail: Some(op),
             ..Sink::training(&rounds).with_source_test()
         };
-        let outcome = FrlTrainer::new(sink, Phy::default())
+        let outcome = trainer(sink, Phy::default())
             .train(&[RATE], &TrainingConfig::default())
             .await;
         assert!(
-            matches!(outcome, Err(TrainingError::Scdc { error, .. }) if error == op),
+            matches!(outcome, Err(TrainingError::Scdc { error, .. }) if error == Fail(op)),
             "{op}"
         );
     }
@@ -383,7 +445,7 @@ async fn scdc_and_phy_errors_are_returned() {
             fail: Some(op),
             ..Phy::default()
         };
-        let outcome = FrlTrainer::new(Sink::training(&rounds), phy)
+        let outcome = trainer(Sink::training(&rounds), phy)
             .train(&[RATE], &TrainingConfig::default())
             .await;
         assert!(
@@ -398,8 +460,8 @@ async fn scdc_and_phy_errors_are_returned() {
 async fn traced_training_records_the_attempt() {
     // Not the default, so the trace shows the config it was given.
     let mut config = TrainingConfig::default();
-    config.flt_ready_polls = 49;
-    let mut trainer = FrlTrainer::new(Sink::training(&[all(LtpReq::None)]), Phy::default());
+    config.flt_ready_timeout = Some(Duration::from_millis(299));
+    let mut trainer = trainer(Sink::training(&[all(LtpReq::None)]), Phy::default());
     let (outcome, trace) = trainer.train_at_rate_traced(RATE, &config).await;
     assert!(matches!(
         outcome.map(|trained| trained.outcome),
@@ -410,17 +472,37 @@ async fn traced_training_records_the_attempt() {
     ));
     assert_eq!(trace.rates, [RATE]);
     assert_eq!(trace.config, config);
-    assert!(matches!(
-        trace.events[..2],
-        [
-            TrainingEvent::SourceTestConfigRead { config, .. },
-            TrainingEvent::FltReady { after_polls: 2, .. },
-        ] if config == SourceTestConfig::default()
-    ));
-    assert!(matches!(
-        trace.events.last(),
-        Some(TrainingEvent::FrlStart { .. })
-    ));
+    assert_successful_events(&trace.events);
+}
+
+/// The first events of an attempt on a sink ready on the second read, and the last two.
+fn assert_successful_events(events: &[TrainingEvent]) {
+    let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
+    assert!(
+        matches!(
+            kinds[..3],
+            [
+                TrainingEventKind::Started { .. },
+                TrainingEventKind::SourceTestConfigRead { config, .. },
+                TrainingEventKind::FltReady { after_polls: 2, .. },
+            ] if config == SourceTestConfig::default()
+        ),
+        "{kinds:?}"
+    );
+    assert!(
+        matches!(
+            kinds[kinds.len() - 2..],
+            [
+                TrainingEventKind::FrlStart { .. },
+                TrainingEventKind::Ended {
+                    end: TrainingEnd::Success(RATE),
+                    exit: ExitStatus::NotRun,
+                    ..
+                },
+            ]
+        ),
+        "{kinds:?}"
+    );
 }
 
 #[pollster::test]
@@ -441,9 +523,9 @@ async fn exit_to_tmds_performs_lts_l_over_async_io() {
         waits: true,
         ..Phy::default()
     };
-    let mut trainer = FrlTrainer::new(sink, phy);
+    let mut trainer = trainer(sink, phy);
     assert_eq!(trainer.exit_to_tmds().await, Ok(()));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert!(!sink.configured);
     assert_eq!(phy.rates, [HdmiForumFrl::NotSupported]);
     assert_eq!(phy.patterns, [LanePatterns::default()]);
@@ -455,13 +537,13 @@ async fn exit_to_tmds_reports_each_ends_error() {
         fail: Some("write_frl_config"),
         ..Sink::default()
     };
-    let mut trainer = FrlTrainer::new(sink, Phy::default());
+    let mut trainer = trainer(sink, Phy::default());
     let result = trainer.exit_to_tmds().await;
     assert!(
         matches!(
             result,
             Err(ExitError {
-                scdc: Some("write_frl_config"),
+                scdc: Some(Fail("write_frl_config")),
                 phy: None,
                 ..
             })
@@ -482,7 +564,7 @@ async fn exit_to_tmds_recovers_a_dropped_train_future() {
         waits: true,
         ..Phy::default()
     };
-    let mut trainer = FrlTrainer::new(sink, phy);
+    let mut trainer = trainer(sink, phy);
     let config = TrainingConfig::default();
     {
         let mut train = core::pin::pin!(trainer.train(&[RATE], &config));
@@ -497,7 +579,7 @@ async fn exit_to_tmds_recovers_a_dropped_train_future() {
     );
 
     assert_eq!(trainer.exit_to_tmds().await, Ok(()));
-    let (sink, phy) = trainer.into_parts();
+    let (sink, phy, ..) = trainer.into_parts();
     assert!(!sink.configured);
     assert_eq!(phy.rates.last(), Some(&HdmiForumFrl::NotSupported));
 }
@@ -510,7 +592,7 @@ async fn undefined_requests_come_back_as_warnings() {
         waits: true,
         ..Sink::training(&[reserved, all(LtpReq::None)])
     };
-    let trained = FrlTrainer::new(sink, Phy::default())
+    let trained = trainer(sink, Phy::default())
         .train(&[RATE], &TrainingConfig::default())
         .await
         .unwrap();
@@ -533,7 +615,7 @@ async fn train_with_events_reports_each_event_over_async_io() {
         ..Sink::training(&[per_lane(), all(LtpReq::None)])
     };
     let mut events = Vec::new();
-    let trained = FrlTrainer::new(sink, Phy::default())
+    let trained = trainer(sink, Phy::default())
         .train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
             events.push(event)
         })
@@ -546,22 +628,12 @@ async fn train_with_events_reports_each_event_over_async_io() {
             ..
         }
     ));
-    assert!(matches!(
-        events[..2],
-        [
-            TrainingEvent::SourceTestConfigRead { config, .. },
-            TrainingEvent::FltReady { after_polls: 2, .. },
-        ] if config == SourceTestConfig::default()
-    ));
-    assert!(matches!(
-        events.last(),
-        Some(TrainingEvent::FrlStart { .. })
-    ));
+    assert_successful_events(&events);
 }
 
 #[pollster::test]
 async fn the_trainer_gives_access_to_its_client_and_phy() {
-    let mut trainer = FrlTrainer::new(Sink::default(), Phy::default());
+    let mut trainer = trainer(Sink::default(), Phy::default());
     trainer
         .phy_mut()
         .set_frl_output(FrlOutput::Active)
@@ -576,36 +648,33 @@ async fn the_trainer_gives_access_to_its_client_and_phy() {
 struct SendSink(Sink);
 
 impl SendScdcClient for SendSink {
-    type Error = &'static str;
+    type Error = Fail;
 
-    async fn read_flt_ready(&mut self) -> Result<bool, &'static str> {
+    async fn read_flt_ready(&mut self) -> Result<bool, Fail> {
         ScdcClient::read_flt_ready(&mut self.0).await
     }
 
-    async fn read_update_flags(&mut self) -> Result<UpdateFlags, &'static str> {
+    async fn read_update_flags(&mut self) -> Result<UpdateFlags, Fail> {
         ScdcClient::read_update_flags(&mut self.0).await
     }
 
-    async fn clear_update_flags(
-        &mut self,
-        flags: ClearableUpdateFlags,
-    ) -> Result<(), &'static str> {
+    async fn clear_update_flags(&mut self, flags: ClearableUpdateFlags) -> Result<(), Fail> {
         ScdcClient::clear_update_flags(&mut self.0, flags).await
     }
 
-    async fn read_ltp_requests(&mut self) -> Result<LtpRequests, &'static str> {
+    async fn read_ltp_requests(&mut self) -> Result<LtpRequests, Fail> {
         ScdcClient::read_ltp_requests(&mut self.0).await
     }
 
-    async fn read_source_test_config(&mut self) -> Result<SourceTestConfig, &'static str> {
+    async fn read_source_test_config(&mut self) -> Result<SourceTestConfig, Fail> {
         ScdcClient::read_source_test_config(&mut self.0).await
     }
 
-    async fn write_config_0_defaults(&mut self) -> Result<(), &'static str> {
+    async fn write_config_0_defaults(&mut self) -> Result<(), Fail> {
         ScdcClient::write_config_0_defaults(&mut self.0).await
     }
 
-    async fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), &'static str> {
+    async fn write_frl_config(&mut self, config: FrlConfig) -> Result<(), Fail> {
         ScdcClient::write_frl_config(&mut self.0, config).await
     }
 }
@@ -634,19 +703,22 @@ impl SendFrlPhy for SendPhy {
 }
 
 type SendResults<C, P> = (
-    Result<Trained, TrainingError<C, P>>,
+    Result<Trained<C, P>, TrainingError<C, P>>,
     Result<(), ExitError<C, P>>,
-    Result<Trained, TrainingError<C, P>>,
+    Result<Trained<C, P>, TrainingError<C, P>>,
 );
 
-/// Trains, exits, trains again with events and, with `alloc`, traced.
-async fn train_exit_train<C: ScdcClient, P: FrlPhy>(
-    trainer: &mut FrlTrainer<C, P>,
+/// Trains, exits, exits with events, trains again with events and, with `alloc`, traced.
+async fn train_exit_train<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel>(
+    trainer: &mut FrlTrainer<C, P, K, D, X>,
     config: &TrainingConfig,
     events: &mut usize,
 ) -> SendResults<C::Error, P::Error> {
     let trained = trainer.train(&[RATE], config).await;
     let exit = trainer.exit_to_tmds().await;
+    let _ = trainer
+        .exit_to_tmds_with_events(&mut |_| *events += 1)
+        .await;
     let with_events = trainer
         .train_with_events(&[RATE], config, &mut |_| *events += 1)
         .await;
@@ -661,11 +733,18 @@ async fn train_exit_train<C: ScdcClient, P: FrlPhy>(
 /// [`train_exit_train`] generic over the `Send` twins, as a future that must be `Send`:
 /// this compiles only if every training future is `Send` in generic code, so it could be
 /// spawned on a multi-threaded executor.
-fn spawnable<'a, C: SendScdcClient, P: SendFrlPhy>(
-    trainer: &'a mut FrlTrainer<C, P>,
+fn spawnable<'a, C, P, K, D, X>(
+    trainer: &'a mut FrlTrainer<C, P, K, D, X>,
     config: &'a TrainingConfig,
     events: &'a mut usize,
-) -> impl Future<Output = SendResults<C::Error, P::Error>> + Send + 'a {
+) -> impl Future<Output = SendResults<C::Error, P::Error>> + Send + 'a
+where
+    C: SendScdcClient,
+    P: SendFrlPhy,
+    K: Clock + Send + Sync,
+    D: SendDelay,
+    X: Cancel + Send + Sync,
+{
     train_exit_train(trainer, config, events)
 }
 
@@ -675,10 +754,10 @@ async fn the_send_twins_train_in_generic_send_code() {
         waits: true,
         ..Sink::training(&[per_lane(), all(LtpReq::None)])
     };
-    let mut trainer = FrlTrainer::new(SendSink(sink), SendPhy(Phy::default()));
+    let mut trainer = trainer(SendSink(sink), SendPhy(Phy::default()));
     let mut config = TrainingConfig::default();
     // The second attempt finds no more requests; keep its timeout short.
-    config.ltp_polls = 10;
+    config.ltp_timeout = Duration::from_millis(20);
     let mut events = 0;
     let (trained, exit, with_events) = spawnable(&mut trainer, &config, &mut events).await;
     assert!(matches!(
@@ -696,9 +775,9 @@ async fn the_send_twins_train_in_generic_send_code() {
 /// Runs `trainer` with events over the default config, and returns the result, the
 /// events and both ends.
 async fn run_with_events<C: ScdcClient, P: FrlPhy>(
-    mut trainer: FrlTrainer<C, P>,
+    mut trainer: FrlTrainer<C, P, SimTime, SimTime>,
 ) -> (
-    Result<Trained, TrainingError<C::Error, P::Error>>,
+    Result<Trained<C::Error, P::Error>, TrainingError<C::Error, P::Error>>,
     Vec<TrainingEvent>,
     C,
     P,
@@ -709,7 +788,7 @@ async fn run_with_events<C: ScdcClient, P: FrlPhy>(
             events.push(event)
         })
         .await;
-    let (scdc, phy) = trainer.into_parts();
+    let (scdc, phy, ..) = trainer.into_parts();
     (result, events, scdc, phy)
 }
 
@@ -730,10 +809,11 @@ async fn the_send_twin_forwards_every_operation_unchanged() {
     // The same sink through the plain client and through the twin: every value the
     // blanket implementation forwards shows up in the events or in what the ends recorded.
     let (plain, plain_events, plain_sink, plain_phy) =
-        run_with_events(FrlTrainer::new(comparison_sink(), Phy::default())).await;
-    let (twin, twin_events, SendSink(twin_sink), SendPhy(twin_phy)) = run_with_events(
-        FrlTrainer::new(SendSink(comparison_sink()), SendPhy(Phy::default())),
-    )
+        run_with_events(trainer(comparison_sink(), Phy::default())).await;
+    let (twin, twin_events, SendSink(twin_sink), SendPhy(twin_phy)) = run_with_events(trainer(
+        SendSink(comparison_sink()),
+        SendPhy(Phy::default()),
+    ))
     .await;
     assert!(plain.is_ok());
     assert_eq!(twin, plain);
@@ -745,4 +825,75 @@ async fn the_send_twin_forwards_every_operation_unchanged() {
     assert_eq!(twin_phy.patterns, plain_phy.patterns);
     assert_eq!(twin_phy.outputs, plain_phy.outputs);
     assert_eq!(twin_phy.equalization, plain_phy.equalization);
+}
+
+#[pollster::test]
+async fn the_waits_are_awaited_on_the_delay() {
+    let time = SimTime {
+        waits: true,
+        ..SimTime::default()
+    };
+    let mut trainer = FrlTrainer::new(Sink::default(), Phy::default(), time.clone(), time);
+    let trained = trainer
+        .train(&[RATE], &TrainingConfig::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        trained.outcome,
+        TrainingOutcome::FallbackRequired {
+            reason: FallbackReason::FltReadyTimeout,
+            ..
+        }
+    ));
+    assert_eq!(trainer.clock().elapsed(), Duration::from_millis(300));
+}
+
+#[pollster::test]
+async fn a_cancel_flag_stops_training_and_runs_lts_l() {
+    let stop = AtomicBool::new(false);
+    // Waits on every operation and never passes, so the flag is set mid-training.
+    let sink = Sink {
+        waits: true,
+        ..Sink::training(&[per_lane(); 64])
+    };
+    let mut trainer = trainer(sink, Phy::default()).with_cancel(&stop);
+    let trained = trainer
+        .train_with_events(&[RATE], &TrainingConfig::default(), &mut |event| {
+            if matches!(event.kind, TrainingEventKind::LtpRequested { .. }) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            trained.outcome,
+            TrainingOutcome::Cancelled {
+                at: CancelPoint::Training(RATE),
+                exit: TmdsExit::Exited,
+                ..
+            }
+        ),
+        "{:?}",
+        trained.outcome
+    );
+    let (sink, phy, ..) = trainer.into_parts();
+    assert!(!sink.configured);
+    assert_eq!(phy.rates.last(), Some(&HdmiForumFrl::NotSupported));
+}
+
+#[pollster::test]
+async fn exit_to_tmds_with_events_reports_its_steps() {
+    let mut events = Vec::new();
+    let result = trainer(Sink::default(), Phy::default())
+        .exit_to_tmds_with_events(&mut |event| events.push(event.kind))
+        .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        events,
+        [
+            TrainingEventKind::ExitStarted,
+            TrainingEventKind::ExitedToTmds
+        ]
+    );
 }

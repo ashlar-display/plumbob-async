@@ -22,14 +22,15 @@ plumbob-async covers:
 
 - `ScdcClient`: the async typed SCDC interface trait, the counterpart of
   `plumbob::ScdcClient`, and its `Send` twin `SendScdcClient`,
-- `FrlTrainer<C, P>`: owns an async `ScdcClient` and an async `FrlPhy` and runs
+- `FrlTrainer<C, P, K, D, X>`: owns an async `ScdcClient` and `FrlPhy`, a clock, an async
+  delay and a cancel flag, and runs
   `plumbob::lts::run` over them (`train`, `train_at_rate`, their traced forms and
   `train_with_events`), and runs LTS:L on its own (`exit_to_tmds`),
 - re-exports of the shared protocol and training types from `plumbob`.
 
 The following are out of scope:
 
-- **The training procedure itself** — LTS:2 → LTS:3 → LTS:P, LTS:4, LTS:L, the poll
+- **The training procedure itself** — LTS:2 → LTS:3 → LTS:P, LTS:4, LTS:L, the time
   limits and the retrain limit are `plumbob`'s; see its architecture document.
 - **Rate fallback policy** — the caller decides which rates to pass to `train` and what
   to do with a `FallbackRequired`.
@@ -37,10 +38,8 @@ The following are out of scope:
   does not decode raw register bytes.
 - **PHY vendor sequences** — plumbob-async calls `FrlPhy` methods; the register sequences
   are in platform PHY backends.
-- **Timing** — the poll limits in `TrainingConfig` assume one poll every 2 ms by default.
-  The interval belongs inside the polled `ScdcClient` methods, where an async
-  implementation can await a timer, and so does a wall-clock deadline or a cancel signal
-  (see "Cancellation" below).
+- **A clock or timer** — the caller supplies hdmi-hal-async's `Clock` and `Delay`; the
+  waits and their limits are `plumbob`'s.
 - **Executor dependency** — the traits impose no constraint on which async runtime is used.
 
 ---
@@ -70,7 +69,7 @@ meaning and implementer obligations, each an `async fn`.
 
 ```rust
 pub trait ScdcClient {
-    type Error;
+    type Error: DdcError;
 
     async fn read_flt_ready(&mut self) -> Result<bool, Self::Error>;
     async fn read_update_flags(&mut self) -> Result<UpdateFlags, Self::Error>;
@@ -98,7 +97,8 @@ promises nothing about its future. For that code, `SendScdcClient` is `ScdcClien
 methods, each returning a future that is `Send`, a `Send` error, and `Send` as a
 supertrait, since the futures borrow the client mutably. A blanket implementation makes
 every `SendScdcClient` an `ScdcClient`, so `FrlTrainer` takes either; with both twins,
-the futures of every training method and of `exit_to_tmds` are `Send` in generic code.
+a `SendDelay` and a `Sync` clock and cancel flag, the futures of every training method and
+of `exit_to_tmds` are `Send` in generic code.
 A test checks this at compile time, generic over the twins. The code must be bounded by
 the twins alone: with `C: SendScdcClient + ScdcClient` the compiler uses the explicit
 `ScdcClient` bound rather than the blanket implementation, and the futures are opaque
@@ -116,32 +116,36 @@ twins, once it is stable.
 
 ---
 
-## `FrlTrainer<C, P>`
+## `FrlTrainer<C, P, K, D, X = NoCancel>`
 
 ```rust
-impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
-    pub fn new(scdc: C, phy: P) -> Self;
-    pub fn into_parts(self) -> (C, P);
+impl<C: ScdcClient, P: FrlPhy, K: Clock, D: Delay, X: Cancel> FrlTrainer<C, P, K, D, X> {
+    pub fn new(scdc: C, phy: P, clock: K, delay: D) -> Self;      // X = NoCancel
+    pub fn with_cancel<X2: Cancel>(self, cancel: X2) -> FrlTrainer<C, P, K, D, X2>;
+    pub fn into_parts(self) -> (C, P, K, D, X);
+    pub fn clock(&self) -> &K;
     pub fn scdc(&self) -> &C;
     pub fn scdc_mut(&mut self) -> &mut C;
     pub fn phy(&self) -> &P;
     pub fn phy_mut(&mut self) -> &mut P;
     pub async fn exit_to_tmds(&mut self) -> Result<(), ExitError<C::Error, P::Error>>;
+    pub async fn exit_to_tmds_with_events<F: FnMut(TrainingEvent)>(&mut self, record: &mut F)
+        -> Result<(), ExitError<C::Error, P::Error>>;
 
     pub async fn train(&mut self, rates: &[HdmiForumFrl], config: &TrainingConfig)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
     pub async fn train_at_rate(&mut self, rate: HdmiForumFrl, config: &TrainingConfig)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
 
     #[cfg(feature = "alloc")]
     pub async fn train_traced(&mut self, rates: &[HdmiForumFrl], config: &TrainingConfig)
-        -> (Result<Trained, TrainingError<C::Error, P::Error>>, TrainingTrace);
+        -> (Result<Trained<..>, TrainingError<..>>, TrainingTrace);
     #[cfg(feature = "alloc")]
     pub async fn train_at_rate_traced(&mut self, rate: HdmiForumFrl, config: &TrainingConfig)
-        -> (Result<Trained, TrainingError<C::Error, P::Error>>, TrainingTrace);
+        -> (Result<Trained<..>, TrainingError<..>>, TrainingTrace);
     pub async fn train_with_events<F: FnMut(TrainingEvent)>(&mut self,
         rates: &[HdmiForumFrl], config: &TrainingConfig, record: &mut F)
-        -> Result<Trained, TrainingError<C::Error, P::Error>>;
+        -> Result<Trained<..>, TrainingError<..>>;
 }
 ```
 
@@ -149,9 +153,10 @@ impl<C: ScdcClient, P: FrlPhy> FrlTrainer<C, P> {
 the training methods `async`.
 
 Each training method runs `plumbob::lts::run` over a private adapter that implements
-`plumbob::lts::TrainingIo` by `.await`ing the trainer's `ScdcClient` and `FrlPhy`. The
+`plumbob::lts::TrainingIo` by `.await`ing the trainer's `ScdcClient`, `FrlPhy` and `Delay`,
+and reading its `Clock` and `Cancel`. The
 outcomes, errors and `TrainingEvent`s are therefore exactly plumbob's: a sync trace and an
-async trace of the same sink are identical. `exit_to_tmds` runs `plumbob::lts::exit_to_tmds`
+async trace of the same sink over the same clock are identical. `exit_to_tmds` runs `plumbob::lts::exit_to_tmds`
 over the same adapter.
 
 ### Cancellation
@@ -164,19 +169,12 @@ from `Drop`. A transport transaction in flight may also be abandoned part-way.
 
 The trainer itself is unaffected: it holds no state between calls, so it can train again
 or run `exit_to_tmds` straight away. The documented recovery is that a caller who drops
-a `train` future calls `exit_to_tmds()` before anything else. Bounding training with an
-external timeout is discouraged in favour of `TrainingConfig`'s poll limits, which end
-every attempt in a defined state.
+a `train` future calls `exit_to_tmds()` before anything else.
 
-A deadline or cancel signal the poll limits cannot express belongs in the `ScdcClient`:
-one polled read fails with the caller's own error and every later call goes through, so
-training stops through LTS:L and `train` returns `TrainingError::Scdc` with both ends in
-TMDS (unless `exit_to_tmds_on_error` is off or the sink sets `FLT_no_timeout`), where a
-dropped future leaves them as they were. A read made after LTS:L has begun (after a
-`write_frl_config` with `NotSupported`) must not fail, until a `write_frl_config` with an
-FRL rate starts training again. plumbob's `ScdcClient` documentation ("Stopping early")
-and architecture document ("How long one `train` call can take") cover the rule and the
-bound.
+The way to stop an attempt is the cancel flag (`with_cancel`), for an unplug, a shutdown or
+a wall-clock deadline: training stops at its next check, runs LTS:L and returns
+`TrainingOutcome::Cancelled`. plumbob's architecture document ("Stopping early") says where
+the flag is read. A flag set during a delay is seen when the delay ends.
 
 ---
 
@@ -187,17 +185,20 @@ path:
 
 ```rust
 pub use plumbob::{
-    ClearableUpdateFlags, ExitError, FallbackReason, FfeLevels,
-    FrlConfig, LtpReq, LtpRequests, MAX_WARNINGS, SourceTestConfig, TmdsExit, Trained,
-    TrainingConfig, TrainingError, TrainingEvent, TrainingOutcome, TrainingWarning,
-    UpdateFlags,
+    CancelPoint, ClearableUpdateFlags, DdcError, DdcErrorKind, ExitError, ExitStatus,
+    FallbackReason, FfeLevels, FrlConfig, FrlStartWait, LtpReq, LtpRequests, MAX_EXIT_EVENTS,
+    MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS, MAX_WARNINGS, OnFfeChange, RateList, RefusalReason,
+    SourceTestConfig, TmdsExit, Trained, TrainingConfig, TrainingEnd, TrainingError,
+    TrainingEvent, TrainingEventKind, TrainingOutcome, TrainingStep, TrainingWarning,
+    UpdateFlags, lts::MAX_READS_WITHOUT_PROGRESS, max_events,
 };
 #[cfg(feature = "alloc")]
 pub use plumbob::TrainingTrace;
 ```
 
 `HdmiForumFrl` comes from `display-types`; the `hdmi-hal` data types (`LanePatterns`,
-`FrlOutput`, `EqParams`, `TxFfeRestrictions`, …) from `hdmi-hal-async`.
+`FrlOutput`, `EqParams`, `TxFfeRestrictions`, …), `Cancel`, `NoCancel`, `Clock`, `Delay`,
+`SendDelay` and `Timestamp` from `hdmi-hal-async`.
 
 ---
 
@@ -207,7 +208,7 @@ pub use plumbob::TrainingTrace;
 src/
   lib.rs              — #![no_std], re-exports, module declarations, crate-level docs
   client.rs           — the async ScdcClient trait and its Send twin
-  trainer/mod.rs      — FrlTrainer<C, P> and its TrainingIo adapter
+  trainer/mod.rs      — FrlTrainer and its TrainingIo adapter
   trainer/tests.rs    — tests of the async driver
 ```
 

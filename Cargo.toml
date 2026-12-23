@@ -24,6 +24,11 @@ display-types = { version = "0.8.1", default-features = false }
 [dev-dependencies]
 pollster = { version = "1.0", features = ["macro"] }
 
+# Until plumbob's next release: its timed waits, cancel and events. This crate's release is
+# held with plumbob's (stack board, plumbob-poll-timing).
+[patch.crates-io]
+plumbob = { git = "https://github.com/ashlar-display/plumbob", rev = "d1d4e797cc436515336664effea9171585842468" }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

@@ -1,7 +1,7 @@
 # Testing Strategy
 
 The training state machine is `plumbob::lts::run`, and plumbob's test suite covers it:
-every link training state, poll limit, per-lane rule, fallback and trace event.
+every link training state, time limit, per-lane rule, fallback and trace event.
 plumbob-async adds no training logic, so its tests check the part it does add — driving
 that state machine through async I/O. No real hardware, network or async runtime is
 required beyond the executor used to drive the tests.
@@ -28,6 +28,7 @@ The library itself imposes no executor constraint. Any runtime that can drive an
   and `SendFrlPhy`.
 - `Phy` — an async `FrlPhy` that records the rates, patterns, output modes and
   equalization it is given, with the same failure and waiting options.
+- `SimTime` — the clock and delay: only the delay advances the clock, and it can wait too.
 - Waiting is real: `WaitOnce` is a future that returns `Pending` once and wakes itself
   before completing, so the executor has to poll the training future again.
 
@@ -52,6 +53,8 @@ The tests check:
 - **The twin forwards every operation unchanged**: the same scripted sink through the
   plain client and through `SendSink` gives the same result, events, sink records and
   PHY records
+- The waits awaited on the delay, a cancel flag stopping an attempt through LTS:L, and
+  `exit_to_tmds_with_events`
 - Undefined LTP requests coming back as `TrainingWarning`s
 - The accessors (`scdc`, `scdc_mut`, `phy`, `phy_mut`) and the test doubles' operations
   that training does not use

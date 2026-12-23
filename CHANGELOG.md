@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Requires plumbob 0.7**, whose waits are timed rather than counted: see plumbob's
+  changelog for `TrainingConfig`, the events and the outcomes.
+- **`FrlTrainer::new` takes a clock and an async delay** (hdmi-hal-async's `Clock` and
+  `Delay`), the type is `FrlTrainer<C, P, K, D, X>`, and `into_parts` returns five parts.
+- **`ScdcClient`'s and `SendScdcClient`'s methods no longer have to wait** the poll
+  interval, and their `Error` must implement `DdcError`.
+- **`Trained` and `TrainingOutcome` take the SCDC and PHY error types.**
+
+### Added
+
+- `FrlTrainer::with_cancel`, `clock` and `exit_to_tmds_with_events`.
+- Re-exports of plumbob's new types and constants, and of `Cancel`, `NoCancel`, `Clock`,
+  `Delay`, `SendDelay`, `Timestamp`, `DdcError` and `DdcErrorKind`.
+
 ### Internal
 
 - Mutation testing (cargo-mutants) runs the shared workflow in `ashlar-display/.github`: on
