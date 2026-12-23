@@ -38,8 +38,9 @@ dependencies = [
 
 [[package]]
 name = "plumbob"
-version = "0.6.0"
-source = "git+https://github.com/ashlar-display/plumbob?rev=d1d4e797cc436515336664effea9171585842468#d1d4e797cc436515336664effea9171585842468"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "312c5668b300db1ec390fb71aeaeb4f00861f702391030320ec546fa63eb2474"
 dependencies = [
  "display-types",
  "hdmi-hal",
