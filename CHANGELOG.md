@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
 ### Breaking changes
 
 - **Requires plumbob 0.7**, whose waits are timed rather than counted: see plumbob's
