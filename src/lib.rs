@@ -10,6 +10,10 @@
 //! `Send` twins, [`SendScdcClient`] and [`SendFrlPhy`]; every twin is also an
 //! implementation of the plain trait.
 //!
+//! The waits are timed on a [`Clock`] and an async [`Delay`] the trainer is given, and a
+//! [`Cancel`] flag stops an attempt. With the twins, a spawned trainer also needs a
+//! [`SendDelay`] and a clock and flag that are `Sync`.
+//!
 //! # Features
 //!
 //! - **`alloc`** — enables `TrainingTrace`, `FrlTrainer::train_traced` and
@@ -32,9 +36,12 @@ pub use client::{ScdcClient, SendScdcClient};
 pub use trainer::FrlTrainer;
 
 pub use plumbob::{
-    ClearableUpdateFlags, ExitError, FallbackReason, FfeLevels, FrlConfig, LtpReq, LtpRequests,
-    MAX_WARNINGS, SourceTestConfig, TmdsExit, Trained, TrainingConfig, TrainingError,
-    TrainingEvent, TrainingOutcome, TrainingWarning, UpdateFlags,
+    CancelPoint, ClearableUpdateFlags, DdcError, DdcErrorKind, ExitError, ExitStatus,
+    FallbackReason, FfeLevels, FrlConfig, FrlStartWait, LtpReq, LtpRequests, MAX_EXIT_EVENTS,
+    MAX_SINK_EVENTS_PER_PASS, MAX_SOURCE_TEST_EVENTS_PER_PASS, MAX_WARNINGS, OnFfeChange, RateList,
+    RefusalReason, SourceTestConfig, TmdsExit, Trained, TrainingConfig, TrainingEnd, TrainingError,
+    TrainingEvent, TrainingEventKind, TrainingOutcome, TrainingStep, TrainingWarning, UpdateFlags,
+    lts::MAX_READS_WITHOUT_PROGRESS, max_events,
 };
 
 #[cfg(feature = "alloc")]
@@ -44,7 +51,9 @@ pub use plumbob::TrainingTrace;
 // re-exported from `hdmi-hal-async` so that callers and PHY implementations use the same
 // versions plumbob-async does without depending on that crate themselves. A plain comment:
 // a doc comment here would head the inlined documentation of every item re-exported.
+pub use hdmi_hal_async::cancel::{Cancel, NoCancel};
 pub use hdmi_hal_async::phy::{FrlPhy, SendFrlPhy};
+pub use hdmi_hal_async::time::{Clock, Delay, SendDelay, Timestamp};
 pub use hdmi_hal_async::{
     EqParams, FrlOutput, HdmiForumFrl, LaneEqParams, LanePatterns, LtpPattern, TxFfeLevel,
     TxFfeRestrictions,

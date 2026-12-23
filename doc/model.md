@@ -21,15 +21,15 @@ For field-level documentation of each re-exported type, see
 | `UpdateFlags`          | struct | All seven `Update_0` flags; `new(…)` (bit order) or set fields on the default                             |
 | `ClearableUpdateFlags` | struct | The flags `clear_update_flags` takes: all but `RR_Test`                                                   |
 | `SourceTestConfig`     | struct | All six `Source_Test_Configuration` bits; `new(…)` or set fields on the default                           |
-| `TrainingConfig`       | struct | Per-attempt configuration: FFE levels, poll limits, retrain limit                                         |
+| `TrainingConfig`       | struct | Per-attempt configuration: FFE levels, time limits, retrain limit                                         |
 | `Trained`              | struct | What `train` returns: the `outcome` and the attempt's warnings (`warnings()`)                             |
-| `TrainingOutcome`      | enum   | `Success { achieved_rate, .. }`, `FallbackRequired { reason, .. }`, or `NoTimeoutHold { rate, .. }`       |
+| `TrainingOutcome`      | enum   | `Success`, `FallbackRequired`, `NoTimeoutHold` or `Cancelled`       |
 | `TrainingWarning`      | enum   | A non-fatal anomaly, such as an undefined LTP request; repeats merged                                     |
 | `FallbackReason`       | enum   | Why an attempt ended without a link                                                                       |
 | `TrainingError`        | enum   | Hard failure: `Scdc { error, exit }` or `Phy { error, exit }`; `ExitFailed`; `InvalidRates`; or `NoRates` |
 | `TmdsExit`             | enum   | What LTS:L did after an I/O failure: `Exited`, `Failed(ExitError)`, `Skipped` or `HeldUnderTest`          |
 | `ExitError`            | struct | A failed LTS:L: each end's first error (`scdc`, `phy`)                                                    |
-| `TrainingEvent`        | enum   | One trace event                                                                                           |
+| `TrainingEvent`        | struct | A time stamp and a `TrainingEventKind`                                                                                           |
 | `TrainingTrace`        | struct | The rates, config and ordered events of an attempt (`alloc` feature)                                      |
 
 ---
@@ -50,18 +50,19 @@ with a `Send` error. Every `SendScdcClient` is an `ScdcClient` through a blanket
 implementation; a type implements one of the two. Implement it, with hdmi-hal-async's
 `SendFrlPhy`, to spawn training on a multi-threaded executor from generic code.
 
-### `FrlTrainer<C, P>`
+### `FrlTrainer<C, P, K, D, X>`
 
-The same shape as `plumbob::FrlTrainer<C, P>`, with different trait bounds:
+The same shape as `plumbob::FrlTrainer`, with different trait bounds:
 
 |                  | plumbob                  | plumbob-async                  |
 |------------------|--------------------------|--------------------------------|
 | `C` bound        | `plumbob::ScdcClient`    | `plumbob_async::ScdcClient`    |
 | `P` bound        | `hdmi_hal::phy::FrlPhy` | `hdmi_hal_async::phy::FrlPhy` |
+| `D` bound        | `hdmi_hal::time::Delay` | `hdmi_hal_async::time::Delay` |
 | Training methods | `fn`                     | `async fn`                     |
 | State machine    | `plumbob::lts::run`      | `plumbob::lts::run`            |
 
-`new`, `into_parts` and the accessors (`scdc`, `scdc_mut`, `phy`, `phy_mut`) are not
+`new`, `with_cancel`, `into_parts` and the accessors (`clock`, `scdc`, `scdc_mut`, `phy`, `phy_mut`) are not
 async; the training methods and `exit_to_tmds` are.
 
 ---
@@ -74,7 +75,8 @@ These are `plumbob`'s types, re-exported unchanged:
   is back in TMDS and the PHY's FRL is off. A normal protocol outcome; the caller decides
   what to do next.
 - **`NoTimeoutHold { rate }`** — the sink is under compliance test (`FLT_no_timeout`) and
-  the poll cap ran out; the link is left as it is for the test equipment.
+  the cap ran out; the link is left as it is for the test equipment.
+- **`Cancelled { at, exit }`** — the caller's cancel flag stopped the attempt.
 - **`TrainingError::Scdc { error, exit }` / `TrainingError::Phy { error, exit }`** — a
   hard I/O failure from the async SCDC client or PHY, unrelated to whether the link could
   have trained. LTS:L still runs afterwards, unless `exit_to_tmds_on_error` is off or
